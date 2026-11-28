@@ -8,18 +8,8 @@ export default function HistoryPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedSeverity, setSelectedSeverity] = useState('ALL');
 
-  // Use real detections or backfill with sample inspections if empty
-  const allDetections = (recentDetections && recentDetections.length > 0)
-    ? recentDetections
-    : SAMPLE_RECENT_INSPECTIONS.map(s => ({
-        id: s.id,
-        event_id: `DEF-SAMPLE-${s.id}`,
-        timestamp: s.timestamp,
-        type: s.type,
-        confidence: s.confidence,
-        severity: s.type === 'Good' ? 'LOW' : 'HIGH',
-        fabricPosition: '14.2 m'
-      }));
+  // Use real detections from the active session (starts at 0 on session reset)
+  const allDetections = recentDetections || [];
 
   // Filter items
   const filtered = allDetections.filter(item => {

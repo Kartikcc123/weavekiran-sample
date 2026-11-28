@@ -187,4 +187,16 @@ class Database:
                 "defect_counts": {}
             }
 
+    async def clear_all_defects(self):
+        if not self.connected:
+            return 0
+        try:
+            result = await self.db.defects.delete_many({})
+            deleted = int(result.deleted_count or 0)
+            print(f"[DATABASE] Cleared {deleted} defect records on session reset")
+            return deleted
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to clear defects: {e}")
+            return 0
+
 db = Database()

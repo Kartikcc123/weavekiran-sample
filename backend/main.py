@@ -5,7 +5,7 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
@@ -19,7 +19,7 @@ BEEP_CONFIDENCE_THRESHOLD = 0.35  # Only beep when confidence >= this value
 BEEP_FREQUENCY = 1000  # Hz
 BEEP_DURATION = 300   # milliseconds
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -48,6 +48,19 @@ app.add_middleware(
 camera = get_camera()
 
 
+DEFAULT_DEFECT_LIMITS = {
+    "stain": 5,
+    "hole": 5,
+    "thread": 5,
+}
+
+DEFECT_LABELS = {
+    "stain": "Stain",
+    "hole": "Hole",
+    "thread": "Thread Error",
+}
+
+
 class State:
     def __init__(self):
         self.latest_frame_bytes = None
@@ -66,6 +79,12 @@ class State:
             "hole": 0,
             "seam": 0
         }
+
+        # Company defect acceptance limits (max accepted count per defect class; stops machine when count > limit)
+        self.defect_limits = dict(DEFAULT_DEFECT_LIMITS)
+        self.machine_stopped_by_limit = False
+        self.auto_stopped_reason = None
+        self.exceeded_defects = []
 
         # Tracking
         self.active_tracks = {}  # track_id -> dict
@@ -98,18 +117,40 @@ class ConnectionManager:
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
-        self.active_connections.append(websocket)
+        if websocket not in self.active_connections:
+            self.active_connections.append(websocket)
 
     def disconnect(self, websocket: WebSocket):
-        if websocket in self.active_connections:
+        while websocket in self.active_connections:
             self.active_connections.remove(websocket)
 
-    async def broadcast(self, message: dict):
-        for connection in self.active_connections:
+    async def close_all(self):
+        for connection in list(self.active_connections):
+            self.disconnect(connection)
             try:
+                await connection.close()
+            except Exception:
+                pass
+
+    async def broadcast(self, message: dict):
+        stale_connections: List[WebSocket] = []
+        for connection in list(self.active_connections):
+            try:
+                if (
+                    getattr(connection, "client_state", None) is not None
+                    and connection.client_state.name != "CONNECTED"
+                ) or (
+                    getattr(connection, "application_state", None) is not None
+                    and connection.application_state.name != "CONNECTED"
+                ):
+                    stale_connections.append(connection)
+                    continue
                 await connection.send_json(message)
-            except Exception as e:
-                print(f"[WS_ERROR] Failed to send JSON: {e}")
+            except Exception:
+                stale_connections.append(connection)
+
+        for dead_conn in stale_connections:
+            self.disconnect(dead_conn)
 
 manager = ConnectionManager()
 
@@ -172,8 +213,93 @@ def match_track(d, tracks, iou_thresh, dist_thresh):
             
     return None
 
+def get_grouped_defect_counts(defect_counts: dict) -> dict:
+    stain = 0
+    hole = 0
+    thread = 0
+    for k, v in (defect_counts or {}).items():
+        kl = str(k).lower()
+        val = int(v or 0)
+        if "stain" in kl:
+            stain += val
+        elif "hole" in kl:
+            hole += val
+        elif any(w in kl for w in ("thread", "warp", "weft", "seam")):
+            thread += val
+    return {
+        "stain": stain,
+        "hole": hole,
+        "thread": thread,
+    }
+
+
+def check_and_enforce_defect_limits():
+    grouped = get_grouped_defect_counts(state.defect_counts)
+    exceeded = []
+    for key in ("stain", "hole", "thread"):
+        limit = state.defect_limits.get(key)
+        count = grouped.get(key, 0)
+        if limit is not None and int(limit) >= 0 and count > int(limit):
+            exceeded.append({
+                "id": key,
+                "name": DEFECT_LABELS[key],
+                "count": count,
+                "limit": int(limit),
+            })
+
+    if exceeded:
+        was_already_stopped = state.machine_stopped_by_limit
+        state.machine_stopped_by_limit = True
+        state.exceeded_defects = exceeded
+        reasons = [
+            f"{item['name']} ({item['count']} found / {item['limit']} accepted)"
+            for item in exceeded
+        ]
+        state.auto_stopped_reason = f"Machine stopped: Limit exceeded for {', '.join(reasons)}"
+
+        if arduino.connected and (arduino.loom_running or not was_already_stopped):
+            arduino.stop_motor()
+            print(f"[LIMIT EXCEEDED] Arduino motor stopped automatically! {state.auto_stopped_reason}")
+        else:
+            arduino.loom_running = False
+            arduino.motor_state = "STOPPED"
+            if not was_already_stopped:
+                print(f"[LIMIT EXCEEDED] {state.auto_stopped_reason}")
+
+        if not was_already_stopped and winsound is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.run_in_executor(None, winsound.Beep, 880, 600)
+            except RuntimeError:
+                pass
+    else:
+        state.machine_stopped_by_limit = False
+        state.exceeded_defects = []
+        state.auto_stopped_reason = None
+
+    return grouped
+
+
+def build_stats_payload():
+    grouped = check_and_enforce_defect_limits()
+    return {
+        "total_defects": state.total_defects,
+        "major_defects": state.major_defects,
+        "defect_counts": state.defect_counts,
+        "grouped_counts": grouped,
+        "defect_limits": state.defect_limits,
+        "machine_stopped_by_limit": state.machine_stopped_by_limit,
+        "auto_stopped_reason": state.auto_stopped_reason,
+        "exceeded_defects": state.exceeded_defects,
+    }
+
+
 def build_production_status():
-    return arduino.status()
+    check_and_enforce_defect_limits()
+    status = arduino.status()
+    status["machine_stopped_by_limit"] = state.machine_stopped_by_limit
+    status["auto_stopped_reason"] = state.auto_stopped_reason
+    return status
 
 
 async def process_frame(frame, force_broadcast=False):
@@ -382,6 +508,7 @@ async def process_frame(frame, force_broadcast=False):
         for d in detections
     ]
 
+    stats_payload = build_stats_payload()
     event_payload = {
         "timestamp": datetime.now().isoformat(),
         "loom_id": "LOOM-01",
@@ -389,11 +516,7 @@ async def process_frame(frame, force_broadcast=False):
         "frame_detections": frame_detections,
         "frame_size": {"width": frame_w, "height": frame_h},
         "new_events": new_events,
-        "stats": {
-            "total_defects": state.total_defects,
-            "major_defects": state.major_defects,
-            "defect_counts": state.defect_counts
-        },
+        "stats": stats_payload,
         "production": build_production_status()
     }
 
@@ -423,17 +546,14 @@ async def async_background_loop():
             if not state.inspection_active or camera is None:
                 # Still broadcast status updates periodically even when camera is idle
                 if current_time - last_ws_send >= 1.0:
+                    stats_payload = build_stats_payload()
                     await manager.broadcast({
                         "timestamp": datetime.now().isoformat(),
                         "loom_id": "LOOM-01",
                         "current_detections": [],
                         "frame_detections": [],
                         "new_events": [],
-                        "stats": {
-                            "total_defects": state.total_defects,
-                            "major_defects": state.major_defects,
-                            "defect_counts": state.defect_counts
-                        },
+                        "stats": stats_payload,
                         "production": build_production_status()
                     })
                     last_ws_send = current_time
@@ -443,17 +563,14 @@ async def async_background_loop():
             success, frame = await loop.run_in_executor(None, camera.read)
             if not success or frame is None:
                 if current_time - last_ws_send >= 1.0:
+                    stats_payload = build_stats_payload()
                     await manager.broadcast({
                         "timestamp": datetime.now().isoformat(),
                         "loom_id": "LOOM-01",
                         "current_detections": [],
                         "frame_detections": [],
                         "new_events": [],
-                        "stats": {
-                            "total_defects": state.total_defects,
-                            "major_defects": state.major_defects,
-                            "defect_counts": state.defect_counts
-                        },
+                        "stats": stats_payload,
                         "production": build_production_status()
                     })
                     last_ws_send = current_time
@@ -497,13 +614,15 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    state.is_running = False
+    await manager.close_all()
     arduino.stop_motor()
     arduino.stop()
     db.disconnect()
 
 
 async def video_generator():
-    while True:
+    while state.is_running:
         if state.latest_frame_bytes is not None:
             yield (
                 b"--frame\r\n"
@@ -543,7 +662,7 @@ def _decode_browser_frame(data_str: str):
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     try:
-        while True:
+        while state.is_running:
             message = await websocket.receive()
             if message.get("type") == "websocket.disconnect":
                 break
@@ -566,23 +685,21 @@ async def websocket_endpoint(websocket: WebSocket):
                     async with state.frame_lock:
                         await process_frame(frame, force_broadcast=True)
                 else:
+                    stats_payload = build_stats_payload()
                     await websocket.send_json({
                         "timestamp": datetime.now().isoformat(),
                         "loom_id": "LOOM-01",
                         "current_detections": [],
                         "frame_detections": [],
                         "new_events": [],
-                        "stats": {
-                            "total_defects": state.total_defects,
-                            "major_defects": state.major_defects,
-                            "defect_counts": state.defect_counts
-                        },
+                        "stats": stats_payload,
                         "production": build_production_status()
                     })
-    except WebSocketDisconnect:
-        manager.disconnect(websocket)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
     except Exception as e:
         print(f"[WS] Disconnected with error: {e}")
+    finally:
         manager.disconnect(websocket)
 
 
@@ -598,21 +715,62 @@ def get_status():
     }
 
 
-@app.post("/api/loom/start")
-async def start_loom():
-    if not arduino.connected:
-        raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
-    if not arduino.start_motor():
-        raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
+@app.get("/api/defect-limits")
+async def get_defect_limits():
+    stats_payload = build_stats_payload()
+    return {
+        "ok": True,
+        "defect_limits": state.defect_limits,
+        "stats": stats_payload,
+        "production": build_production_status(),
+    }
+
+
+@app.post("/api/defect-limits")
+async def update_defect_limits(payload: Dict[str, int] = Body(...)):
+    for key in ("stain", "hole", "thread"):
+        if key in payload and payload[key] is not None:
+            try:
+                val = int(payload[key])
+                if val >= 0:
+                    state.defect_limits[key] = val
+            except (ValueError, TypeError):
+                pass
+
+    stats_payload = build_stats_payload()
     prod = build_production_status()
     await manager.broadcast({
         "timestamp": datetime.now().isoformat(),
         "loom_id": "LOOM-01",
-        "stats": {
-            "total_defects": state.total_defects,
-            "major_defects": state.major_defects,
-            "defect_counts": state.defect_counts
-        },
+        "stats": stats_payload,
+        "production": prod,
+    })
+    return {
+        "ok": True,
+        "defect_limits": state.defect_limits,
+        "stats": stats_payload,
+        "production": prod,
+    }
+
+
+@app.post("/api/loom/start")
+async def start_loom():
+    check_and_enforce_defect_limits()
+    if state.machine_stopped_by_limit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{state.auto_stopped_reason}. Reset session or increase limit to start."
+        )
+    if not arduino.connected:
+        raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
+    if not arduino.start_motor():
+        raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
+    stats_payload = build_stats_payload()
+    prod = build_production_status()
+    await manager.broadcast({
+        "timestamp": datetime.now().isoformat(),
+        "loom_id": "LOOM-01",
+        "stats": stats_payload,
         "production": prod
     })
     return {"ok": True, **prod}
@@ -624,15 +782,12 @@ async def stop_loom():
         raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
     if not arduino.stop_motor():
         raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
+    stats_payload = build_stats_payload()
     prod = build_production_status()
     await manager.broadcast({
         "timestamp": datetime.now().isoformat(),
         "loom_id": "LOOM-01",
-        "stats": {
-            "total_defects": state.total_defects,
-            "major_defects": state.major_defects,
-            "defect_counts": state.defect_counts
-        },
+        "stats": stats_payload,
         "production": prod
     })
     return {"ok": True, **prod}
@@ -640,10 +795,15 @@ async def stop_loom():
 
 @app.post("/api/reset")
 async def reset_session():
-    if not arduino.connected:
-        raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
-    if not arduino.reset_motor():
-        raise HTTPException(status_code=503, detail="Arduino is not connected from your device")
+    if arduino.connected:
+        arduino.reset_motor()
+    else:
+        arduino.loom_running = False
+        arduino.motor_state = "STOPPED"
+
+    arduino.fabric_meters = 0.0
+    arduino.fabric_speed = 0.0
+    arduino.rounds_completed = 0
 
     state.total_defects = 0
     state.major_defects = 0
@@ -656,29 +816,37 @@ async def reset_session():
     }
     state.active_tracks.clear()
     state.next_track_id = 1
+    state.recent_evidence.clear()
+    state.machine_stopped_by_limit = False
+    state.auto_stopped_reason = None
+    state.exceeded_defects = []
 
+    deleted_count = await db.clear_all_defects()
+
+    stats_payload = build_stats_payload()
     prod = build_production_status()
     await manager.broadcast({
         "timestamp": datetime.now().isoformat(),
         "loom_id": "LOOM-01",
         "current_detections": [],
         "frame_detections": [],
-        "stats": {
-            "total_defects": state.total_defects,
-            "major_defects": state.major_defects,
-            "defect_counts": state.defect_counts
-        },
-        "production": prod
+        "new_events": [],
+        "stats": stats_payload,
+        "production": prod,
+        "session_reset": True
     })
 
-    # Stored database history is preserved (deleted: 0) so existing data is never lost
-    return {"ok": True, "deleted": 0, "message": "Session reset; reverse mode active", **prod}
+    return {
+        "ok": True,
+        "deleted": deleted_count,
+        "message": "Session reset to zero",
+        **prod
+    }
 
 
 @app.get("/stats")
 async def get_stats():
-    stats = await db.get_stats()
-    return stats
+    return build_stats_payload()
 
 
 @app.get("/api/defects")

@@ -6,11 +6,10 @@ import LoomStatusCard from './LoomStatusCard';
 export default function KpiCards() {
   const { stats } = useSimulation();
 
-  // Dynamic calculations from existing data
+  // Live session counts (start from 0 on session reset)
   const totalDefects = stats?.totalDefects ?? 0;
-  
-  // Real or realistic total inspections based on defect count and normal runs
-  const totalInspections = Math.max(42, totalDefects + 36);
+  const normalCount = stats?.normalCount ?? 0;
+  const totalInspections = totalDefects + normalCount;
 
   const cards = [
     {
@@ -28,7 +27,7 @@ export default function KpiCards() {
       icon: AlertTriangle,
       iconBg: 'bg-[#EF4444]',
       iconColor: 'text-white',
-      value: totalDefects > 0 ? totalDefects : 6,
+      value: totalDefects,
       label: 'Defects Detected',
       sublabel: 'Today',
       chartColor: 'text-[#EF4444]'

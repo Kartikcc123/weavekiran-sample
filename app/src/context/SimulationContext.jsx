@@ -1,15 +1,71 @@
-import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { API_BASE_URL, WS_URL } from '../config';
 
 const SimulationContext = createContext();
+
+const LIMITS_STORAGE_KEY = 'weave_kiran_defect_limits';
+
+export const DEFAULT_DEFECT_LIMITS = {
+  stain: 5,
+  hole: 5,
+  thread: 5
+};
+
+const DEFECT_LABELS = {
+  stain: 'Stain',
+  hole: 'Hole',
+  thread: 'Thread Error'
+};
+
+export function getGroupedDefectCounts(defectCounts = {}) {
+  let stain = 0;
+  let hole = 0;
+  let thread = 0;
+  for (const [k, v] of Object.entries(defectCounts || {})) {
+    const kl = String(k).toLowerCase();
+    const val = Number(v) || 0;
+    if (kl.includes('stain')) {
+      stain += val;
+    } else if (kl.includes('hole')) {
+      hole += val;
+    } else if (kl.includes('thread') || kl.includes('warp') || kl.includes('weft') || kl.includes('seam')) {
+      thread += val;
+    }
+  }
+  return { stain, hole, thread };
+}
+
+function loadSavedLimits() {
+  try {
+    const raw = localStorage.getItem(LIMITS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        stain: Number(parsed.stain ?? DEFAULT_DEFECT_LIMITS.stain),
+        hole: Number(parsed.hole ?? DEFAULT_DEFECT_LIMITS.hole),
+        thread: Number(parsed.thread ?? DEFAULT_DEFECT_LIMITS.thread)
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return { ...DEFAULT_DEFECT_LIMITS };
+}
 
 export function SimulationProvider({ children }) {
   // Session Stats
   const [stats, setStats] = useState({
     totalDefects: 0,
     majorDefects: 0,
+    normalCount: 0,
     defectCounts: {}
   });
+
+  // Track when current inspection session started (resets on Reset Session)
+  const [sessionStartTime, setSessionStartTime] = useState(() => Date.now());
+
+  // Company Defect Acceptance Limits (max accepted defects before machine stops)
+  const [defectLimits, setDefectLimits] = useState(loadSavedLimits);
 
   // Production / Backend Status
   const [backendStatus, setBackendStatus] = useState(null);
@@ -61,9 +117,75 @@ export function SimulationProvider({ children }) {
     }
   }, []);
 
+  const playStopAlarm = useCallback(() => {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      [0, 0.22, 0.44].forEach((offset) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(740, ctx.currentTime + offset);
+        gain.gain.setValueAtTime(0.12, ctx.currentTime + offset);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + offset + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + offset);
+        osc.stop(ctx.currentTime + offset + 0.18);
+      });
+    } catch {
+      // Ignore browser autoplay restrictions
+    }
+  }, []);
+
+  // Sync saved defect acceptance limits with backend
+  const syncLimitsToBackend = useCallback(async (limitsToSync) => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/defect-limits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(limitsToSync)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.production) {
+          setProduction(prev => ({ ...prev, ...data.production }));
+          setBackendStatus(prev => (prev ? { ...prev, ...data.production } : data.production));
+        }
+      }
+    } catch {
+      // Backend might be offline; local evaluation still works
+    }
+  }, []);
+
+  const updateDefectLimit = useCallback((defectKey, newLimitValue) => {
+    const numericLimit = Number(newLimitValue);
+    if (Number.isNaN(numericLimit) || numericLimit < 0) return;
+
+    setDefectLimits(prev => {
+      const next = { ...prev, [defectKey]: numericLimit };
+      try {
+        localStorage.setItem(LIMITS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage error
+      }
+      syncLimitsToBackend(next);
+      return next;
+    });
+  }, [syncLimitsToBackend]);
+
   // 1. Fetch initial status & stats
   const fetchInitialData = async () => {
     try {
+      await syncLimitsToBackend(loadSavedLimits());
+
       const resStatus = await fetch(`${API_BASE_URL}/status`);
       if (resStatus.ok) {
         const statusData = await resStatus.json();
@@ -139,12 +261,21 @@ export function SimulationProvider({ children }) {
             setFrameDetections(payload.frame_detections);
           }
 
+          // If session was reset by any client, clear all local state to zero
+          if (payload.session_reset) {
+            setRecentDetections([]);
+            setCurrentDefect(null);
+            setFrameDetections([]);
+            setSessionStartTime(Date.now());
+          }
+
           // Update stats from the payload
           if (payload.stats) {
             setStats({
-              totalDefects: payload.stats.total_defects,
-              majorDefects: payload.stats.major_defects,
-              defectCounts: payload.stats.defect_counts
+              totalDefects: payload.stats.total_defects ?? 0,
+              majorDefects: payload.stats.major_defects ?? 0,
+              normalCount: payload.stats.normal_count ?? 0,
+              defectCounts: payload.stats.defect_counts || {}
             });
           }
 
@@ -266,13 +397,26 @@ export function SimulationProvider({ children }) {
     const res = await fetch(`${API_BASE_URL}/api/reset`, { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.detail || 'Arduino is not connected from your device');
+      throw new Error(data.detail || 'Could not reset session');
     }
-    setStats({ totalDefects: 0, majorDefects: 0, defectCounts: {} });
+    setStats({ totalDefects: 0, majorDefects: 0, normalCount: 0, defectCounts: {} });
+    setRecentDetections([]);
     setCurrentDefect(null);
     setFrameDetections([]);
-    setProduction(prev => ({ ...prev, ...data }));
-    setBackendStatus(prev => prev ? { ...prev, ...data } : data);
+    setSessionStartTime(Date.now());
+    setProduction(prev => ({
+      ...prev,
+      ...data,
+      fabric_inspected: 0,
+      fabric_speed: 0,
+      loom_running: Boolean(data.loom_running)
+    }));
+    setBackendStatus(prev => (prev ? {
+      ...prev,
+      ...data,
+      fabric_inspected: 0,
+      fabric_speed: 0
+    } : data));
     return data;
   };
 
@@ -290,9 +434,61 @@ export function SimulationProvider({ children }) {
   const startLoom = () => sendLoomCommand('start');
   const stopLoom = () => sendLoomCommand('stop');
 
+  // Evaluate defect counts against company acceptance limits (stops machine when count > limit)
+  const groupedDefectCounts = useMemo(
+    () => getGroupedDefectCounts(stats?.defectCounts),
+    [stats?.defectCounts]
+  );
+
+  const exceededDefects = useMemo(() => {
+    const list = [];
+    for (const key of ['stain', 'hole', 'thread']) {
+      const limit = Number(defectLimits?.[key] ?? DEFAULT_DEFECT_LIMITS[key]);
+      const count = groupedDefectCounts[key] ?? 0;
+      if (limit >= 0 && count > limit) {
+        list.push({
+          id: key,
+          name: DEFECT_LABELS[key],
+          count,
+          limit
+        });
+      }
+    }
+    return list;
+  }, [defectLimits, groupedDefectCounts]);
+
+  const machineStoppedByLimit = exceededDefects.length > 0;
+  const autoStoppedReason = useMemo(() => {
+    if (!machineStoppedByLimit) return null;
+    const details = exceededDefects
+      .map(d => `${d.name} (${d.count} found / ${d.limit} accepted)`)
+      .join(', ');
+    return `Machine stopped: Limit exceeded for ${details}`;
+  }, [machineStoppedByLimit, exceededDefects]);
+
+  const prevStoppedByLimitRef = useRef(false);
+  useEffect(() => {
+    if (machineStoppedByLimit && !prevStoppedByLimitRef.current) {
+      playStopAlarm();
+      setProduction(prev => ({ ...prev, loom_running: false, motor_state: 'STOPPED' }));
+      setBackendStatus(prev => (prev ? { ...prev, loom_running: false, motor_state: 'STOPPED' } : prev));
+      if (production?.arduino_connected && production?.loom_running) {
+        fetch(`${API_BASE_URL}/api/loom/stop`, { method: 'POST' }).catch(() => {});
+      }
+    }
+    prevStoppedByLimitRef.current = machineStoppedByLimit;
+  }, [machineStoppedByLimit, playStopAlarm, production?.arduino_connected, production?.loom_running]);
+
   return (
     <SimulationContext.Provider value={{
       stats,
+      sessionStartTime,
+      groupedDefectCounts,
+      defectLimits,
+      updateDefectLimit,
+      exceededDefects,
+      machineStoppedByLimit,
+      autoStoppedReason,
       backendStatus,
       production,
       recentDetections,

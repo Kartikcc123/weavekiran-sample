@@ -3,22 +3,23 @@ import { Activity, Cpu, Gauge, Ruler, Clock, Layers } from 'lucide-react';
 import { useSimulation } from '../context/SimulationContext';
 
 export default function ProductionStatus() {
-  const { backendStatus, production } = useSimulation();
+  const { backendStatus, production, sessionStartTime } = useSimulation();
   
-  // Calculate inspection runtime
+  // Calculate inspection runtime (resets to 00:00:00 on Reset Session)
   const [runtimeStr, setRuntimeStr] = useState("00:00:00");
   
   useEffect(() => {
-    const startTime = Date.now();
+    const startTime = sessionStartTime || Date.now();
+    setRuntimeStr("00:00:00");
     const interval = setInterval(() => {
-      const elapsed = Math.floor((Date.now() - startTime) / 1000);
+      const elapsed = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
       const h = String(Math.floor(elapsed / 3600)).padStart(2, '0');
       const m = String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0');
       const s = String(elapsed % 60).padStart(2, '0');
       setRuntimeStr(`${h}:${m}:${s}`);
     }, 1000);
     return () => clearInterval(interval);
-  }, []);
+  }, [sessionStartTime]);
 
   const isRunning = backendStatus?.status === 'running';
   const isArduino = Boolean(production?.arduino_connected);

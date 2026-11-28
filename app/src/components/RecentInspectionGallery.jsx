@@ -35,11 +35,8 @@ export default function RecentInspectionGallery() {
     };
   });
 
-  // If we have fewer than 6 real detections, backfill with sample items to keep layout balanced
-  const displayCards = [
-    ...realCards,
-    ...SAMPLE_RECENT_INSPECTIONS.slice(realCards.length, 6)
-  ].slice(0, 6);
+  // Show only real detections from the active session (empty when reset to zero)
+  const displayCards = realCards;
 
   return (
     <div className="bg-white rounded-2xl p-4 border border-[#E5E7EB] shadow-xs flex flex-col">
@@ -61,44 +58,50 @@ export default function RecentInspectionGallery() {
         </Link>
       </div>
 
-      {/* Horizontal Cards Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 overflow-x-auto pb-1">
-        {displayCards.map((item, index) => (
-          <div
-            key={item.id || index}
-            className="flex flex-col bg-[#F8FAFC] rounded-xl border border-[#E2E8F0] overflow-hidden hover:shadow-md transition-all duration-200 group"
-          >
-            {/* Image Swatch with Pill Badge */}
-            <div className="relative aspect-4/3 w-full overflow-hidden bg-gray-200">
-              <img
-                src={item.image}
-                alt={item.type}
-                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-transparent pointer-events-none" />
-              
-              {/* Pill Badge at bottom-left */}
-              <div className="absolute bottom-1.5 left-1.5 z-10">
-                <span
-                  className={`${item.badgeColor} text-[10px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider shadow-xs`}
-                >
-                  {item.type}
+      {/* Horizontal Cards Grid or Empty Session State */}
+      {displayCards.length > 0 ? (
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 overflow-x-auto pb-1">
+          {displayCards.map((item, index) => (
+            <div
+              key={item.id || index}
+              className="flex flex-col bg-[#F8FAFC] rounded-xl border border-[#E2E8F0] overflow-hidden hover:shadow-md transition-all duration-200 group"
+            >
+              {/* Image Swatch with Pill Badge */}
+              <div className="relative aspect-4/3 w-full overflow-hidden bg-gray-200">
+                <img
+                  src={item.image}
+                  alt={item.type}
+                  className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-transparent pointer-events-none" />
+                
+                {/* Pill Badge at bottom-left */}
+                <div className="absolute bottom-1.5 left-1.5 z-10">
+                  <span
+                    className={`${item.badgeColor} text-[10px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider shadow-xs`}
+                  >
+                    {item.type}
+                  </span>
+                </div>
+              </div>
+
+              {/* Card Footer: Time on left, Confidence % on right */}
+              <div className="px-2.5 py-2 flex items-center justify-between text-xs bg-white">
+                <span className="font-mono text-[10px] font-semibold text-[#64748B]">
+                  {item.timeStr}
+                </span>
+                <span className="font-extrabold text-[#0F172A] text-xs">
+                  {item.confPct || `${Math.round(item.confidence * 100)}%`}
                 </span>
               </div>
             </div>
-
-            {/* Card Footer: Time on left, Confidence % on right */}
-            <div className="px-2.5 py-2 flex items-center justify-between text-xs bg-white">
-              <span className="font-mono text-[10px] font-semibold text-[#64748B]">
-                {item.timeStr}
-              </span>
-              <span className="font-extrabold text-[#0F172A] text-xs">
-                {item.confPct || `${Math.round(item.confidence * 100)}%`}
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      ) : (
+        <div className="py-6 text-center text-xs font-medium text-[#94A3B8] bg-slate-50/70 rounded-xl border border-dashed border-slate-200">
+          No defects recorded in the current session (0 detections).
+        </div>
+      )}
     </div>
   );
 }
